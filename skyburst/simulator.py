@@ -58,6 +58,12 @@ DEFAULT_SIMULATOR_SPEC = {
     # cloud. False keeps the job in the queue without a deadline: it waits for a local GPU (for example, because a
     # spend limit is reached). Added for the P4 evaluation of a monthly spend cap.
     'leave_fn': None,
+    # Optional callable (job) -> bool, called when a job leaves for the cloud for the first time with
+    # 'preempt_cloud_ratio' > 0: True stops it after 'long_job_thres' of cloud time and returns it to the queue. When it
+    # is given, the waiting time is not changed by 'preempt_cloud_ratio': 'waiting_fn' gives both the first wait and
+    # the wait after the stop. Without it, a job is stopped if its runtime exceeds 'long_job_thres' (Star-Wait).
+    # Added for the P4 evaluation, where the cloud time differs from the local runtime.
+    'preempt_fn': None,
     # (Deprecated) Algorithm to immediately send job to cloud (without waiting).
     'filter_alg': None,
     # Prints out simulator state at every timestep.
@@ -125,6 +131,9 @@ def run_simulator(
     time_estimator_error = simulator_spec['time_estimator_error'] / 100.0
     long_job_thres = simulator_spec['long_job_thres']
     preempt_cloud_ratio = simulator_spec['preempt_cloud_ratio']
+    preempt_fn = simulator_spec.get('preempt_fn')
+    if preempt_fn is not None:
+        assert preempt_cloud_ratio > 0 and long_job_thres > 0, 'preempt_fn needs preempt_cloud_ratio and long_job_thres'
     data_gravity = simulator_spec['data_gravity']
     if preempt_cloud_ratio >0:
         assert long_job_thres > 0, 'Must set long_job_thres > 0 if preempt_cloud_ratio > 0'
@@ -194,7 +203,7 @@ def run_simulator(
                     # If a job has not been prempted to the cloud before.
                     if not job.preempt_cloud:
                         # Emulate preemption from cloud back to onprem.
-                        if job.runtime > long_job_thres:
+                        if (preempt_fn(job) if preempt_fn is not None else job.runtime > long_job_thres):
                             # Job will run on the cloud for long_job_thres and then move back to onprem.
                             job.preempt_cloud = True
                             # The job will arrive again at this time (original arrival + original waiting time + long_job_thres)
@@ -238,7 +247,7 @@ def run_simulator(
                 else:
                     arrival = job.arrival
 
-                if preempt_cloud_ratio > 0:
+                if preempt_cloud_ratio > 0 and preempt_fn is None:
                     # Mutate waiting function.
                     waiting_time = max(0.0, deadline - job.runtime - arrival)
                     if job.preempt_cloud:
