@@ -52,6 +52,36 @@ class Cluster(object):
     def get_active_jobs(self):
         return self.active_jobs
 
+    def gpu_demands(self, job):
+        """The GPUs the job takes on each of its nodes (used by try_fit_v2 and try_reserve)."""
+        num_gpus = job.resources['GPUs']
+        if job.nodes == 1:
+            if num_gpus > self.num_gpus_per_node:
+                # Assume worst case colocation
+                # Multinode case, i.e. 26 GPUs, 8 GPU/node cluster -> job_gpu_demands = [8,8,8,2]
+                job_gpu_demands = [self.num_gpus_per_node] * int(
+                    num_gpus / self.num_gpus_per_node)
+                if num_gpus % self.num_gpus_per_node:
+                    job_gpu_demands.append(num_gpus % self.num_gpus_per_node)
+            else:
+                job_gpu_demands = [num_gpus]
+        else:
+            job_gpu_demands = [int(num_gpus / job.nodes)] * job.nodes
+        return job_gpu_demands
+
+    def cancel_reservations(self):
+        """Cancels every reservation and returns the jobs, which wait again (used when the capacity changes)."""
+        jobs = list(self.reserved_jobs.values())
+        for job in jobs:
+            for n_idx, gpu_list in job.allocated_gpus.items():
+                for gpu_idx in gpu_list:
+                    self.nodes[n_idx].reserved_gpus[gpu_idx] = None
+            job.allocated_gpus = {}
+            job.start = None
+            job.block_job_idx = None
+        self.reserved_jobs = {}
+        return jobs
+
     def try_fit_v2(self, cur_timestamp, job):
         global blocked_by_cpu_job
         global blocked_by_gpu_cpu_job
@@ -66,18 +96,7 @@ class Cluster(object):
             return False, []
 
         # Generate job GPU demands
-        if job.nodes == 1:
-            if num_gpus > self.num_gpus_per_node:
-                # Assume worst case colocation
-                # Multinode case, i.e. 26 GPUs, 8 GPU/node cluster -> job_gpu_demands = [8,8,8,2]
-                job_gpu_demands = [self.num_gpus_per_node] * int(
-                    num_gpus / self.num_gpus_per_node)
-                if num_gpus % self.num_gpus_per_node:
-                    job_gpu_demands.append(num_gpus % self.num_gpus_per_node)
-            else:
-                job_gpu_demands = [num_gpus]
-        else:
-            job_gpu_demands = [int(num_gpus / job.nodes)] * job.nodes
+        job_gpu_demands = self.gpu_demands(job)
 
         # =============================================================================
         # Generate Job Plans
@@ -255,26 +274,19 @@ class Cluster(object):
 
     # Backfill Scheduling: Reserve blocking job.
     def try_reserve(self, cur_timestamp, job):
-        max_timestemp = job.deadline - job.runtime
-
-        free_gpus = [n.free_gpus for n in self.nodes]
+        """Reserves GPUs for the job at the earliest end of a running job after which it fits. Counts only the nodes
+        that accept new jobs, splits the job over nodes as try_fit_v2 does, and takes a node with at least as many
+        free GPUs as the job needs there. Returns False if the job cannot start before its waiting limit, or cannot
+        fit even after every running job ends."""
+        job_gpu_demands = self.gpu_demands(job)
         active_job_list = [a_job for a_job in self.active_jobs.values()]
         active_job_list.sort(key=lambda x: x.start + x.runtime)
-
-        num_gpus = job.num_gpus
-        # Generate job GPU demands
-        if num_gpus > self.num_gpus_per_node:
-            # Multinode case, i.e. 26 GPUs, 8 GPU/node cluster -> job_gpu_demands = [8,8,8,2]
-            job_gpu_demands = [self.num_gpus_per_node] * int(
-                num_gpus / self.num_gpus_per_node)
-            if num_gpus % self.num_gpus_per_node:
-                job_gpu_demands.append(num_gpus % self.num_gpus_per_node)
-        else:
-            job_gpu_demands = [num_gpus]
 
         node_free_list = [[] for _ in range(self.num_nodes)]
         node_free_count = [0] * self.num_nodes
         for n_idx, node in enumerate(self.nodes):
+            if not self.online[n_idx]:
+                continue
             for gpu_idx in range(self.num_gpus_per_node):
                 if node.gpu_dict[gpu_idx] or node.reserved_gpus[gpu_idx]:
                     continue
@@ -285,13 +297,15 @@ class Cluster(object):
             if a_job.start + a_job.runtime > job.deadline - job.runtime:
                 return False
             for n_idx, gpu_list in a_job.allocated_gpus.items():
+                if not self.online[n_idx]:
+                    continue
                 for gpu_idx in gpu_list:
                     if self.nodes[n_idx].reserved_gpus[gpu_idx]:
                         continue
                     node_free_list[n_idx].append(gpu_idx)
                     node_free_count[n_idx] += 1
 
-            node_indexes = utils.is_subset(node_free_count, job_gpu_demands)
+            node_indexes = self._nodes_with_room(node_free_count, job_gpu_demands)
             if node_indexes:
                 for idx, n_idx in enumerate(node_indexes):
                     gpu_list = node_free_list[n_idx][-job_gpu_demands[idx]:]
@@ -303,9 +317,21 @@ class Cluster(object):
                 job.block_job_idx = a_job.idx
                 job.start = a_job.start + a_job.runtime
                 return True
-        raise ValueError('I should not go here!')
+        return False
 
-    # Backfill Scheduling: Reserve blocking job.
+    @staticmethod
+    def _nodes_with_room(free_count, demands):
+        """For each demand, a different node with at least that many free GPUs (first in index order); [] if none."""
+        indexes = []
+        for demand in demands:
+            for n_idx, free in enumerate(free_count):
+                if free >= demand and n_idx not in indexes:
+                    indexes.append(n_idx)
+                    break
+            else:
+                return []
+        return indexes
+
     # def try_reserve(self, cur_timestamp, job):
     #     max_timestemp = job.deadline - job.runtime
 
@@ -412,6 +438,7 @@ class Cluster(object):
             if r_job.block_job_idx in c_job_idx:
                 if t > r_job.start:
                     raise ValueError('sus')
+                assert all(self.online[n] for n in r_job.allocated_gpus), 'A reserved job starts on an offline node.'
                 for node_idx, gpu_list in r_job.allocated_gpus.items():
                     cur_node = self.nodes[node_idx]
                     for gpu_idx in gpu_list:

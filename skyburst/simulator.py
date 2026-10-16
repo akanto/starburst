@@ -168,6 +168,10 @@ def run_simulator(
     while len(jobs) > 0 or len(queue) > 0 or cluster.active_jobs:
         # Apply every capacity change that is due.
         while capacity_schedule and capacity_schedule[0][0] <= t:
+            if backfill:
+                # A reservation holds GPUs on nodes that may go offline: cancel it, the job waits again and the
+                # backfill step below reserves anew.
+                queue.extend(cluster.cancel_reservations())
             cluster.set_online_nodes(capacity_schedule.pop(0)[1])
         # Clear cluster of jobs that have completed
         completed_jobs = cluster.try_clear(t)
@@ -310,8 +314,8 @@ def run_simulator(
 
         # Perform EASY backfilling (assumes time estimator).
         if backfill:
-            # Reserve the first element of queue that is blocking
-            if queue:
+            # Reserve the first element of queue that is blocking; one reservation at a time (EASY backfilling)
+            if queue and not cluster.reserved_jobs:
                 job_to_reserve = queue[0]
                 # Reserving large jobs for backfilling (like in Slurm).
                 can_reserve = cluster.try_reserve(t, job_to_reserve)
